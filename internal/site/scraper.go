@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -17,10 +16,10 @@ import (
 	"sync"
 	"text/template"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 	"github.com/samber/lo"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -28,9 +27,12 @@ const (
 	DIR_MODE     = 0o755
 	FILE_MODE    = 0o644
 	PART_SUFFIX  = ".part"
+
+	DEFAULT_CATEGORY = "Uncategorized"
 )
 
 var reUnsafe = regexp.MustCompile(`[\x00-\x1f/\\:*?"<>|]+`)
+var reExtension = regexp.MustCompile(`(?i)\.(?:[a-z][a-z0-9]{1,4}|7z|3mf)$`)
 
 type Scraper struct {
 	Client         *Client
@@ -38,6 +40,9 @@ type Scraper struct {
 	Concurrency    int
 	Force          bool
 	FolderTemplate *template.Template
+
+	manifestOnce sync.Once
+	manifest     *manifest
 }
 
 type PlanItem struct {
@@ -50,10 +55,11 @@ type PlanItem struct {
 type Result struct {
 	Downloaded int
 	Skipped    int
+	Failures   []error
 }
 
 func (s *Scraper) Products(ctx context.Context) ([]Product, error) {
-	body, err := s.Client.GetBytes(ctx, LIBRARY_PATH, "")
+	body, err := s.Client.GetBytes(ctx, Request{URL: LIBRARY_PATH})
 	if err != nil {
 		return nil, fmt.Errorf("fetch library: %w", err)
 	}
@@ -61,7 +67,7 @@ func (s *Scraper) Products(ctx context.Context) ([]Product, error) {
 }
 
 func (s *Scraper) ProductImage(product Product) (Download, error) {
-	target, err := assetURL(s.Client.Base(), product.Image)
+	target, err := resolveURL(s.Client.Base(), product.Image, REQUEST_IMAGE)
 	if err != nil {
 		return Download{}, fmt.Errorf("product %q image: %w", product.Title, err)
 	}
@@ -73,145 +79,108 @@ func (s *Scraper) ProductImage(product Product) (Download, error) {
 }
 
 func (s *Scraper) Items(ctx context.Context, product Product) ([]Item, error) {
-	body, err := s.Client.GetBytes(ctx, product.URL, s.Client.Base().JoinPath(LIBRARY_PATH).String())
+	body, err := s.Client.GetBytes(ctx, Request{URL: product.URL, Referer: s.libraryURL()})
 	if err != nil {
 		return nil, fmt.Errorf("fetch product %q: %w", product.Title, err)
 	}
 	return ParseItems(body, s.Client.Base())
 }
 
+func (s *Scraper) libraryURL() string { return s.Client.Base().JoinPath(LIBRARY_PATH).String() }
+
+// Files lists the files of an item. The usable files are returned even when the error is about some of the others.
 func (s *Scraper) Files(ctx context.Context, product Product, item Item) (Item, []Download, error) {
-	body, err := s.Client.GetBytes(ctx, item.URL, product.URL)
+	body, err := s.Client.GetBytes(ctx, Request{URL: item.URL, Referer: product.URL})
 	if err != nil {
 		return item, nil, fmt.Errorf("fetch item %q: %w", item.Title, err)
 	}
-	details, files, err := ParsePost(body, s.Client.Base())
+	details, found, err := ParsePost(body, s.Client.Base())
+	var failures []error
 	if err != nil {
-		return item, nil, fmt.Errorf("parse item %q: %w", item.Title, err)
+		failures = append(failures, fmt.Errorf("parse item %q: %w", item.Title, err))
 	}
-	for i := range files {
-		if files[i].WistiaID != "" {
-			files[i], err = s.resolveWistia(ctx, files[i], item.URL)
+	var files []Download
+	for _, file := range found {
+		if file.WistiaID != "" {
+			file, err = s.resolveWistia(ctx, file, item.URL)
 			if err != nil {
-				return item, nil, fmt.Errorf("resolve video for item %q: %w", item.Title, err)
+				failures = append(failures, fmt.Errorf("resolve video for item %q: %w", item.Title, err))
+				continue
 			}
 		}
+		files = append(files, file)
 	}
-	if details.Title != "" {
-		item.Title = details.Title
-	}
+	item.Title = lo.CoalesceOrEmpty(details.Title, item.Title)
 	item.Category = details.Category
-	return item, files, nil
+	return item, files, errors.Join(failures...)
 }
 
+// targetDir returns the directory of a file, relative to the output directory and with slashes.
+func (s *Scraper) targetDir(planItem PlanItem) (string, error) {
+	dir, err := s.productFolder(planItem.Product.Title)
+	if err != nil || planItem.ProductImage {
+		return dir, err
+	}
+	category := lo.CoalesceOrEmpty(planItem.Item.Category, DEFAULT_CATEGORY)
+	dir = path.Join(dir, sanitize(category))
+	if !strings.EqualFold(category, "bases") {
+		dir = path.Join(dir, sanitize(planItem.Item.Title))
+	}
+	return dir, nil
+}
+
+// Download saves a file, and returns false if it was already there.
 func (s *Scraper) Download(ctx context.Context, planItem PlanItem) (bool, error) {
-	productFolder, err := s.productFolder(planItem.Product.Title)
+	relativeDir, err := s.targetDir(planItem)
 	if err != nil {
 		return false, err
 	}
-	dir := filepath.Join(s.Output, productFolder)
-	category := planItem.Item.Category
-	if !planItem.ProductImage {
-		if category == "" {
-			category = "Uncategorized"
-		}
-		dir = filepath.Join(dir, sanitize(category))
-		if !strings.EqualFold(category, "bases") {
-			dir = filepath.Join(dir, sanitize(planItem.Item.Title))
-		}
+	s.manifestOnce.Do(func() { s.manifest = loadManifest(s.Output) })
+	file := planItem.Download
+	key := s.manifestURL(file)
+	if !s.Force && s.manifest.exists(relativeDir, key, file) {
+		return false, nil
 	}
+
+	dir := filepath.Join(s.Output, filepath.FromSlash(relativeDir))
 	if err := os.MkdirAll(dir, DIR_MODE); err != nil {
 		return false, err
 	}
-	if !s.Force && alreadyExists(dir, planItem.Download) {
-		return false, nil
-	}
-	if !s.Force {
-		originalDir := filepath.Join(s.Output, sanitize(planItem.Product.Title))
-		var legacyDirs []string
-		if !planItem.ProductImage {
-			legacyDirs = append(legacyDirs, filepath.Join(s.Output, productFolder, sanitize(planItem.Item.Title)))
-		}
-		if originalDir != filepath.Join(s.Output, productFolder) {
-			if planItem.ProductImage {
-				legacyDirs = append(legacyDirs, originalDir)
-			} else {
-				originalCategoryDir := filepath.Join(originalDir, sanitize(category))
-				if !strings.EqualFold(category, "bases") {
-					originalCategoryDir = filepath.Join(originalCategoryDir, sanitize(planItem.Item.Title))
-				}
-				legacyDirs = append(legacyDirs, originalCategoryDir, filepath.Join(originalDir, sanitize(planItem.Item.Title)))
-			}
-		}
-		for _, legacyDir := range legacyDirs {
-			if legacyDir == dir {
-				continue
-			}
-			moved, err := migrateExisting(legacyDir, dir, planItem.Download)
-			if err != nil {
-				return false, err
-			}
-			if moved {
-				return false, nil
-			}
-		}
-	}
-
-	var response *http.Response
-	if planItem.Download.Image {
-		referer := planItem.Item.URL
-		if planItem.ProductImage {
-			referer = s.Client.Base().JoinPath(LIBRARY_PATH).String()
-		}
-		response, err = s.Client.DoImage(ctx, planItem.Download.URL, referer)
-	} else if planItem.Download.Video {
-		response, err = s.Client.DoVideo(ctx, planItem.Download.URL, planItem.Item.URL)
-	} else {
-		response, err = s.Client.Do(ctx, http.MethodGet, planItem.Download.URL, planItem.Item.URL)
-	}
-	if err != nil {
-		return false, err
-	}
-	defer response.Body.Close()
-
-	contentType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if contentType == "text/html" || contentType == "application/xhtml+xml" {
-		return false, errors.New("download endpoint returned an HTML page instead of a file")
-	}
-	if planItem.Download.Image && !strings.HasPrefix(contentType, "image/") {
-		return false, fmt.Errorf("image URL returned unexpected content type %q", contentType)
-	}
-	if planItem.Download.Video && !strings.HasPrefix(contentType, "video/") && contentType != "application/octet-stream" {
-		return false, fmt.Errorf("video URL returned unexpected content type %q", contentType)
-	}
-	name := responseFilename(planItem.Download, response, contentType)
-	if planItem.Download.Video {
-		name = sanitize(planItem.Download.Name)
-	}
-	if name == "." || name == "" {
-		return false, errors.New("download response did not provide a usable filename")
-	}
-
-	tmp, err := os.CreateTemp(dir, sanitize(planItem.Download.Name)+"-*"+PART_SUFFIX)
+	tmp, err := os.CreateTemp(dir, sanitize(file.Name)+"-*"+PART_SUFFIX)
 	if err != nil {
 		return false, err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := io.Copy(tmp, response.Body); err != nil {
-		_ = tmp.Close()
+	defer tmp.Close() // Closed earlier on success, this is for the other cases
+
+	partial := partialFile{file: tmp, download: file}
+	request := Request{Kind: file.kind(), URL: file.URL, Referer: planItem.Item.URL, Prepare: partial.prepare}
+	if planItem.ProductImage {
+		request.Referer = s.libraryURL()
+	}
+	if err := s.Client.Fetch(ctx, request, partial.receive); err != nil {
 		return false, err
 	}
 	if err := tmp.Chmod(FILE_MODE); err != nil {
-		_ = tmp.Close()
 		return false, err
 	}
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
+	if err := s.manifest.save(tmp.Name(), relativeDir, key, partial.name); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// manifestURL identifies a file between runs: outside the site, the query may be a signature that changes.
+func (s *Scraper) manifestURL(file Download) string {
+	target, err := url.Parse(file.URL)
+	if err != nil || s.Client != nil && target.Host == s.Client.Base().Host {
+		return file.URL
+	}
+	target.RawQuery, target.Fragment = "", ""
+	return target.String()
 }
 
 func (s *Scraper) productFolder(original string) (string, error) {
@@ -242,46 +211,52 @@ func (s *Scraper) productFolder(original string) (string, error) {
 	return sanitize(name), nil
 }
 
-func DownloadPlan(ctx context.Context, scraper *Scraper, plan []PlanItem) (Result, error) {
+// DownloadPlan downloads the files as they are received, until the channel is closed. A failure does not stop the others.
+func DownloadPlan(ctx context.Context, scraper *Scraper, plan <-chan PlanItem) Result {
 	var (
 		mu     sync.Mutex
 		result Result
-		group  errgroup.Group
+		group  sync.WaitGroup
 	)
-	group.SetLimit(scraper.Concurrency)
-	for _, entry := range plan {
-		entry := entry
-		group.Go(func() error {
-			downloaded, err := scraper.Download(ctx, entry)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				log.Error().Err(err).
-					Str("product", entry.Product.Title).
-					Str("item", entry.Item.Title).
-					Str("file", entry.Download.Name).
-					Msg("download failed")
-				return fmt.Errorf("%s / %s / %s: %w", entry.Product.Title, entry.Item.Title, entry.Download.Name, err)
+	for range max(1, scraper.Concurrency) {
+		group.Go(func() {
+			for entry := range plan {
+				if ctx.Err() != nil {
+					continue // Interrupted: only empty the channel
+				}
+				downloaded, err := scraper.Download(ctx, entry)
+				if err != nil && ctx.Err() != nil {
+					continue
+				}
+				logger := log.With().Str("product", entry.Product.Title).Str("item", entry.Item.Title).
+					Str("file", entry.Download.Name).Logger()
+				mu.Lock()
+				switch {
+				case err != nil:
+					logger.Warn().Err(err).Msg("download failed")
+					result.Failures = append(result.Failures,
+						fmt.Errorf("%s / %s / %s: %w", entry.Product.Title, entry.Item.Title, entry.Download.Name, err))
+				case downloaded:
+					result.Downloaded++
+					logger.Info().Msg("downloaded")
+				default:
+					result.Skipped++
+					logger.Debug().Msg("already exists")
+				}
+				mu.Unlock()
 			}
-			if downloaded {
-				result.Downloaded++
-				log.Info().Str("file", entry.Download.Name).Str("item", entry.Item.Title).Msg("downloaded")
-			} else {
-				result.Skipped++
-				log.Debug().Str("file", entry.Download.Name).Str("item", entry.Item.Title).Msg("already exists")
-			}
-			return nil
 		})
 	}
-	if err := group.Wait(); err != nil {
-		return result, err
-	}
-	return result, nil
+	group.Wait()
+	return result
 }
 
 func extension(contentType string) string {
 	if contentType == "" || contentType == "application/octet-stream" {
 		return ".zip"
+	}
+	if contentType == "image/jpeg" {
+		return ".jpg" // The first one known by the system is usually .jfif
 	}
 	extensions, err := mime.ExtensionsByType(contentType)
 	if err == nil {
@@ -302,85 +277,53 @@ func responseFilename(file Download, response *http.Response, contentType string
 	if disposition := response.Header.Get("Content-Disposition"); disposition != "" {
 		_, params, err := mime.ParseMediaType(disposition)
 		if err == nil {
-			if original := lo.CoalesceOrEmpty(params["filename*"], params["filename"]); original != "" {
+			if original := params["filename"]; original != "" { // Also set from filename*
 				name = original
 			}
 		}
 	}
 	name = sanitize(filepath.Base(name))
-	if filepath.Ext(name) == "" {
+	if fileExtension(name) == "" {
 		name += extension(contentType)
 	}
 	return name
 }
 
-func alreadyExists(dir string, file Download) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	return lo.SomeBy(entries, func(entry os.DirEntry) bool {
-		return matchesDownloadName(entry, file)
-	})
-}
-
-func migrateExisting(sourceDir, targetDir string, file Download) (bool, error) {
-	entries, err := os.ReadDir(sourceDir)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	for _, entry := range entries {
-		if !matchesDownloadName(entry, file) {
-			continue
-		}
-		source := filepath.Join(sourceDir, entry.Name())
-		target := filepath.Join(targetDir, entry.Name())
-		if _, err := os.Stat(target); err == nil {
-			return false, fmt.Errorf("cannot preserve existing file %q: target already exists", target)
-		} else if !os.IsNotExist(err) {
-			return false, err
-		}
-		if err := os.Rename(source, target); err != nil {
-			return false, fmt.Errorf("move existing download %q: %w", source, err)
-		}
-		log.Info().Str("file", entry.Name()).Msg("reused existing download")
-		return true, nil
-	}
-	return false, nil
-}
-
 func matchesDownloadName(entry os.DirEntry, file Download) bool {
-	if entry.IsDir() || strings.HasSuffix(entry.Name(), PART_SUFFIX) {
+	name := entry.Name()
+	if entry.IsDir() || strings.HasSuffix(name, PART_SUFFIX) {
 		return false
 	}
-	if file.Video && !strings.EqualFold(filepath.Ext(entry.Name()), filepath.Ext(file.Name)) {
-		return false
+	if ext := fileExtension(file.Name); ext != "" {
+		if !strings.EqualFold(fileExtension(name), ext) {
+			return false
+		}
+	} else if isImagePath(name) != file.Image || isVideoPath(name) != file.Video {
+		return false // The page gives no extension: at least do not mix an archive with its picture
 	}
 	aliases := []string{file.Name}
 	if parsed, err := url.Parse(file.URL); err == nil {
 		aliases = append(aliases, path.Base(parsed.Path))
 	}
-	candidate := normalizeFilename(entry.Name())
-	if candidate == "" {
-		return false
-	}
-	return lo.SomeBy(aliases, func(alias string) bool {
+	candidate := normalizeFilename(name)
+	return candidate != "" && lo.SomeBy(aliases, func(alias string) bool {
 		return candidate == normalizeFilename(alias)
 	})
 }
 
+// fileExtension ignores the dots that belong to a title, as in "1. Reaper" or "Base v1.5".
+func fileExtension(name string) string {
+	return reExtension.FindString(name)
+}
+
 func normalizeFilename(name string) string {
-	name = strings.TrimSuffix(name, filepath.Ext(name))
-	var normalized strings.Builder
-	for _, char := range strings.ToLower(name) {
-		if char >= 'a' && char <= 'z' || char >= '0' && char <= '9' {
-			normalized.WriteRune(char)
+	name = strings.TrimSuffix(name, fileExtension(name))
+	return strings.Map(func(char rune) rune {
+		if unicode.IsLetter(char) || unicode.IsDigit(char) {
+			return unicode.ToLower(char)
 		}
-	}
-	return normalized.String()
+		return -1
+	}, name)
 }
 
 func sanitize(name string) string {

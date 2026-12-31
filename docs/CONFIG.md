@@ -12,9 +12,9 @@
 | Selection | bool | `--list` | `-l` | - | No | - | No | - | - | - | - | List library products without opening them |
 | Download | bool | `--force` | - | - | No | - | No | - | - | - | - | Download files again even when they already exist |
 | Download | int | `--concurrency` | `-j` | - | No | - | No | `2` | - | - | - | Concurrent downloads |
-| Network | time.Duration | `--delay` | - | - | No | - | No | `1s` | - | - | - | Minimum delay between requests |
+| Network | time.Duration | `--delay` | - | - | No | - | No | `1s` | - | - | - | Minimum delay between requests to the site; not applied to its CDNs |
 | Network | time.Duration | `--jitter` | - | - | No | - | No | `250ms` | - | - | - | Random extra delay up to this duration |
-| Network | time.Duration | `--timeout` | - | - | No | - | No | `10m` | - | - | - | Timeout for one request |
+| Network | time.Duration | `--timeout` | - | - | No | - | No | `1m` | - | - | - | Longest wait without receiving any data; 0 for no limit |
 | Network | int | `--retries` | - | - | No | - | No | `3` | - | - | - | Retries on network errors and 429/5xx responses |
 | Network | string | `--user-agent` | - | - | No | - | No | `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36` | - | - | - | User-Agent header |
 | Logging | string | `--log-level` | - | - | No | `HEROESINFINITE_LOG_LEVEL` | No | `info` | - | - | - | Log level (trace, debug, info, warn, error) |

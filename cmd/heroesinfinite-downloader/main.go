@@ -8,7 +8,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"text/template"
 
 	"github.com/SR-G/argweave"
 	"github.com/SR-G/sul"
@@ -22,7 +21,10 @@ import (
 	"heroesinfinite-downloader/internal/site"
 )
 
-const APP_NAME = "heroesinfinite-downloader"
+const (
+	APP_NAME   = "heroesinfinite-downloader"
+	QUEUE_SIZE = 100
+)
 
 type planRow struct {
 	Product  string
@@ -82,21 +84,17 @@ func setupLogging(level string) {
 }
 
 func run(ctx context.Context, cfg *config.Config) error {
-	folderTemplate, err := template.New("folder").Option("missingkey=error").Parse(cfg.FolderTemplate)
+	folderTemplate, err := cfg.ParseFolderTemplate()
 	if err != nil {
-		return fmt.Errorf("invalid --folder-template: %w", err)
+		return err
 	}
 	loadedCookies, err := cookies.Load(cfg.CookiesFile, cfg.Cookie)
 	if err != nil {
 		return err
 	}
-	probe, err := site.NewClient(site.ClientOptions{BaseURL: cfg.BaseURL})
-	if err != nil {
-		return err
-	}
 	client, err := site.NewClient(site.ClientOptions{
 		BaseURL:   cfg.BaseURL,
-		Cookies:   cookies.ForHost(loadedCookies, probe.Base().Hostname()),
+		Cookies:   loadedCookies,
 		Delay:     cfg.Delay,
 		Jitter:    cfg.Jitter,
 		Timeout:   cfg.Timeout,
@@ -109,70 +107,100 @@ func run(ctx context.Context, cfg *config.Config) error {
 	scraper := &site.Scraper{
 		Client: client, Output: cfg.Output, Concurrency: cfg.Concurrency, Force: cfg.Force, FolderTemplate: folderTemplate,
 	}
-	if cfg.List {
-		products, err := selectedProducts(ctx, scraper, cfg)
-		if err != nil {
-			return err
-		}
-		printProducts(products)
-		return nil
-	}
-	plan, err := buildPlan(ctx, scraper, cfg)
+	products, err := selectedProducts(ctx, scraper, cfg)
 	if err != nil {
 		return err
 	}
-	if len(plan) == 0 {
+	if cfg.List {
+		printProducts(products)
+		return nil
+	}
+
+	// Files are downloaded while the next pages are still being read
+	queue := make(chan site.PlanItem, QUEUE_SIZE)
+	var crawled crawlResult
+	go func() {
+		defer close(queue)
+		crawled = crawl(ctx, scraper, products, cfg.Items, queue)
+	}()
+	result := site.DownloadPlan(ctx, scraper, queue) // Returns once the queue is closed, crawled is then complete
+	failures := append(crawled.failures, result.Failures...)
+	log.Info().Int("downloaded", result.Downloaded).Int("skipped", result.Skipped).Int("failed", len(failures)).Msg("download finished")
+	if ctx.Err() != nil {
+		return errors.New("interrupted")
+	}
+	if len(failures) > 0 {
+		for _, failure := range failures {
+			log.Error().Err(failure).Msg("not downloaded")
+		}
+		return fmt.Errorf("%d pages or files could not be downloaded", len(failures))
+	}
+	if crawled.files == 0 {
 		return errors.New("no downloadable files match the selection")
 	}
-	printPlan(plan)
-	result, err := site.DownloadPlan(ctx, scraper, plan)
-	log.Info().Int("downloaded", result.Downloaded).Int("skipped", result.Skipped).Msg("download complete")
-	return err
+	return nil
 }
 
-func buildPlan(ctx context.Context, scraper *site.Scraper, cfg *config.Config) ([]site.PlanItem, error) {
-	products, err := selectedProducts(ctx, scraper, cfg)
-	if err != nil {
-		return nil, err
-	}
+type crawlResult struct {
+	files    int
+	failures []error
+}
 
-	itemFilters := lo.Map(cfg.Items, func(item string, _ int) string {
-		return strings.ToLower(strings.TrimSpace(item))
-	})
-	var plan []site.PlanItem
+// crawl reads the pages of the products and queues their files. A page that fails does not stop the others.
+func crawl(ctx context.Context, scraper *site.Scraper, products []site.Product, itemFilters []string, queue chan<- site.PlanItem) crawlResult {
+	var result crawlResult
+	fail := func(err error) {
+		if ctx.Err() == nil {
+			log.Warn().Err(err).Msg("page skipped or incomplete")
+			result.failures = append(result.failures, err)
+		}
+	}
 	for _, product := range products {
+		var plan []site.PlanItem
+		add := func(entry site.PlanItem) {
+			select {
+			case queue <- entry:
+				plan = append(plan, entry)
+			case <-ctx.Done():
+			}
+		}
 		items, err := scraper.Items(ctx, product)
 		if err != nil {
-			return nil, err
+			fail(err)
 		}
 		matchedItem := false
 		for _, item := range items {
-			if len(itemFilters) > 0 && !lo.SomeBy(itemFilters, func(filter string) bool {
-				return strings.Contains(strings.ToLower(item.Title), filter)
-			}) {
+			if ctx.Err() != nil {
+				return result
+			}
+			if !matches(itemFilters, item.Title) {
 				continue
 			}
 			matchedItem = true
 			details, files, err := scraper.Files(ctx, product, item)
 			if err != nil {
-				return nil, err
-			}
-			if details.Title == "" {
-				details.Title = item.Title
+				fail(fmt.Errorf("%s: %w", product.Title, err))
 			}
 			for _, file := range files {
-				plan = append(plan, site.PlanItem{Product: product, Item: details, Download: file})
+				add(site.PlanItem{Product: product, Item: details, Download: file})
 			}
 		}
 		if product.Image != "" && (len(itemFilters) == 0 || matchedItem) {
-			image, err := scraper.ProductImage(product)
-			if err != nil {
-				return nil, err
+			if image, err := scraper.ProductImage(product); err != nil {
+				fail(err)
+			} else {
+				add(site.PlanItem{Product: product, Download: image, ProductImage: true})
 			}
-			plan = append(plan, site.PlanItem{Product: product, Download: image, ProductImage: true})
+		}
+		if ctx.Err() != nil {
+			return result
+		}
+		result.files += len(plan)
+		if len(plan) > 0 {
+			printPlan(plan)
 		}
 	}
-	return plan, nil
+	return result
 }
 
 func selectedProducts(ctx context.Context, scraper *site.Scraper, cfg *config.Config) ([]site.Product, error) {

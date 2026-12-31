@@ -31,13 +31,17 @@ func TestParseLibraryPages(t *testing.T) {
 		t.Fatalf("items %#v, err %v", items, err)
 	}
 
-	files, err := ParseDownloads([]byte(`
+	doc, err := document([]byte(`
 		<div class="downloads">
 		  <a class="downloads__download" href="/courses/downloads/42/model">
 		    <div class="media-body">Model Pack</div>
 		  </a>
-		</div>`), base)
-	if err != nil || len(files) != 1 || files[0].Name != "Model Pack" {
+		</div>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := parseDownloads(doc, base)
+	if len(files) != 1 || files[0].Name != "Model Pack" {
 		t.Fatalf("downloads %#v, err %v", files, err)
 	}
 }
@@ -76,8 +80,12 @@ func TestParseProductsRejectsForeignLinks(t *testing.T) {
 
 func TestParseDownloadsAllowsNoFiles(t *testing.T) {
 	base, _ := url.Parse("https://www.heroesinfinite.com")
-	files, err := ParseDownloads([]byte(`<html><body>No downloads</body></html>`), base)
-	if err != nil || len(files) != 0 {
+	doc, err := document([]byte(`<html><body>No downloads</body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := parseDownloads(doc, base)
+	if len(files) != 0 {
 		t.Fatalf("downloads %#v, err %v", files, err)
 	}
 }
@@ -113,10 +121,28 @@ func TestParsePostIncludesOriginalImageNamesAndCategory(t *testing.T) {
 	}
 }
 
-func TestAssetURLRejectsUntrustedHosts(t *testing.T) {
+func TestResolveURLRejectsUntrustedHosts(t *testing.T) {
 	base, _ := url.Parse("https://www.heroesinfinite.com")
-	if _, err := assetURL(base, "https://example.org/image.jpg"); err == nil {
-		t.Fatal("expected external image host to be rejected")
+	for _, test := range []struct {
+		reference string
+		kind      requestKind
+		want      string
+	}{
+		{"/library", REQUEST_DOCUMENT, "https://www.heroesinfinite.com/library"},
+		{"http://www.heroesinfinite.com/library", REQUEST_DOCUMENT, "https://www.heroesinfinite.com/library"},
+		{"https://a.kajabi-cdn.com/image.jpg", REQUEST_IMAGE, "https://a.kajabi-cdn.com/image.jpg"},
+		{"https://fast.wistia.com/a.mp4", REQUEST_VIDEO, "https://fast.wistia.com/a.mp4"},
+		{"https://a.kajabi-cdn.com/page", REQUEST_DOCUMENT, ""},
+		{"https://fast.wistia.com/image.jpg", REQUEST_IMAGE, ""},
+		{"http://a.kajabi-cdn.com/image.jpg", REQUEST_IMAGE, ""},
+		{"https://notkajabi-cdn.com/image.jpg", REQUEST_IMAGE, ""},
+		{"https://example.org/image.jpg", REQUEST_IMAGE, ""},
+		{"ftp://www.heroesinfinite.com/a", REQUEST_DOCUMENT, ""},
+	} {
+		got, err := resolveURL(base, test.reference, test.kind)
+		if got != test.want || (err != nil) != (test.want == "") {
+			t.Errorf("%s: got %q, err %v, want %q", test.reference, got, err, test.want)
+		}
 	}
 }
 

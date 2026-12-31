@@ -31,23 +31,23 @@ type Download struct {
 	WistiaID string
 }
 
+func (d Download) kind() requestKind {
+	switch {
+	case d.Image:
+		return REQUEST_IMAGE
+	case d.Video:
+		return REQUEST_VIDEO
+	default:
+		return REQUEST_DOCUMENT
+	}
+}
+
 func document(html []byte) (*goquery.Document, error) {
 	return goquery.NewDocumentFromReader(bytes.NewReader(html))
 }
 
 func clean(value string) string {
 	return strings.Join(strings.Fields(value), " ")
-}
-
-func absoluteURL(base *url.URL, reference string) (string, error) {
-	target, err := base.Parse(strings.TrimSpace(reference))
-	if err != nil {
-		return "", err
-	}
-	if target.Host != base.Host {
-		return "", errors.New("link points outside the site")
-	}
-	return target.String(), nil
 }
 
 func ParseProducts(html []byte, base *url.URL) ([]Product, error) {
@@ -62,7 +62,7 @@ func ParseProducts(html []byte, base *url.URL) ([]Product, error) {
 		if !ok {
 			return
 		}
-		target, err := absoluteURL(base, href)
+		target, err := resolveURL(base, href, REQUEST_DOCUMENT)
 		if err != nil {
 			return
 		}
@@ -95,7 +95,7 @@ func ParseItems(html []byte, base *url.URL) ([]Item, error) {
 		if !ok {
 			return
 		}
-		target, err := absoluteURL(base, href)
+		target, err := resolveURL(base, href, REQUEST_DOCUMENT)
 		if err != nil {
 			return
 		}
@@ -114,18 +114,14 @@ func ParseItems(html []byte, base *url.URL) ([]Item, error) {
 	return items, nil
 }
 
-func ParseDownloads(html []byte, base *url.URL) ([]Download, error) {
-	doc, err := document(html)
-	if err != nil {
-		return nil, err
-	}
+func parseDownloads(doc *goquery.Document, base *url.URL) []Download {
 	var downloads []Download
 	doc.Find("a.downloads__download[href]").Each(func(_ int, selection *goquery.Selection) {
 		href, ok := selection.Attr("href")
 		if !ok {
 			return
 		}
-		target, err := absoluteURL(base, href)
+		target, err := resolveURL(base, href, REQUEST_DOCUMENT)
 		if err != nil {
 			return
 		}
@@ -137,10 +133,10 @@ func ParseDownloads(html []byte, base *url.URL) ([]Download, error) {
 			downloads = append(downloads, Download{Name: name, URL: target})
 		}
 	})
-	downloads = lo.UniqBy(downloads, func(file Download) string { return file.URL })
-	return downloads, nil
+	return downloads
 }
 
+// ParsePost returns the details and files of a lesson. The other files are returned even when a video is not usable.
 func ParsePost(html []byte, base *url.URL) (Item, []Download, error) {
 	doc, err := document(html)
 	if err != nil {
@@ -153,17 +149,13 @@ func ParsePost(html []byte, base *url.URL) (Item, []Download, error) {
 		Category: clean(body.Find(".panel__sub-title").First().Text()),
 	}
 
-	downloads, err := ParseDownloads(html, base)
-	if err != nil {
-		return Item{}, nil, err
-	}
-	files := append([]Download(nil), downloads...)
+	files := parseDownloads(doc, base)
 	body.Find("img").AddSelection(doc.Find("#section-post_player .player__video img.thumb")).Each(func(_ int, image *goquery.Selection) {
 		source := imageSource(image)
 		if source == "" {
 			return
 		}
-		target, err := assetURL(base, source)
+		target, err := resolveURL(base, source, REQUEST_IMAGE)
 		if err != nil {
 			return
 		}
@@ -173,19 +165,16 @@ func ParsePost(html []byte, base *url.URL) (Item, []Download, error) {
 		}
 		files = append(files, Download{Name: name, URL: target, Image: true})
 	})
-	videos, err := parseVideos(doc, base)
-	if err != nil {
-		return Item{}, nil, err
-	}
+	videos, videoErr := parseVideos(doc, base)
 	files = append(files, videos...)
 	files = lo.UniqBy(files, func(file Download) string { return file.URL })
-	if item.Title == "" && len(files) == 0 {
+	if videoErr == nil && item.Title == "" && len(files) == 0 {
 		return Item{}, nil, errors.New("post content not found: markup changed or session is not authenticated")
 	}
 	if item.Category == "" {
-		item.Category = "Uncategorized"
+		item.Category = DEFAULT_CATEGORY
 	}
-	return item, files, nil
+	return item, files, videoErr
 }
 
 func imageSource(image *goquery.Selection) string {
@@ -195,21 +184,6 @@ func imageSource(image *goquery.Selection) string {
 		}
 	}
 	return ""
-}
-
-func assetURL(base *url.URL, reference string) (string, error) {
-	target, err := base.Parse(strings.TrimSpace(reference))
-	if err != nil {
-		return "", err
-	}
-	if target.Host == base.Host && (target.Scheme == base.Scheme || target.Scheme == "https") {
-		return target.String(), nil
-	}
-	host := strings.ToLower(target.Hostname())
-	if target.Scheme != "https" || (host != "kajabi-cdn.com" && !strings.HasSuffix(host, ".kajabi-cdn.com")) {
-		return "", errors.New("image URL points outside the site or its Kajabi CDN")
-	}
-	return target.String(), nil
 }
 
 func imageFilename(rawURL string) (string, error) {

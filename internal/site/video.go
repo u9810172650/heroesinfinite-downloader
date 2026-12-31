@@ -3,8 +3,8 @@ package site
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"path"
 	"regexp"
@@ -18,10 +18,11 @@ var wistiaID = regexp.MustCompile(`^[a-zA-Z0-9]{10}$`)
 func parseVideos(doc *goquery.Document, base *url.URL) ([]Download, error) {
 	sections := doc.Find("#section-post_player .player__video, #section-post_body .panel__block")
 	var videos []Download
-	var videoErr error
+	var failures []error
+	fail := func(err error) { failures = append(failures, err) }
 	addWistia := func(id string) {
 		if !wistiaID.MatchString(id) {
-			videoErr = fmt.Errorf("invalid Wistia video ID %q", id)
+			fail(fmt.Errorf("invalid Wistia video ID %q", id))
 			return
 		}
 		videos = append(videos, Download{
@@ -50,7 +51,7 @@ func parseVideos(doc *goquery.Document, base *url.URL) ([]Download, error) {
 	})
 
 	sections.Find("video").Each(func(_ int, element *goquery.Selection) {
-		if videoErr != nil || element.ParentsFiltered(".wistia_embed, [class*='wistia_async_']").Length() > 0 {
+		if element.ParentsFiltered(".wistia_embed, [class*='wistia_async_']").Length() > 0 {
 			return
 		}
 		var sources []string
@@ -70,49 +71,38 @@ func parseVideos(doc *goquery.Document, base *url.URL) ([]Download, error) {
 			foundSource = true
 			parsed, err := url.Parse(source)
 			if err != nil {
-				videoErr = fmt.Errorf("invalid video source: %w", err)
+				fail(fmt.Errorf("invalid video source: %w", err))
 				return
 			}
 			if !isVideoPath(parsed.Path) {
 				continue
 			}
-			target, err := videoURL(base, source)
+			target, err := resolveURL(base, source, REQUEST_VIDEO)
 			if err != nil {
-				videoErr = err
+				fail(err)
 				return
 			}
 			name, err := imageFilename(target)
 			if err != nil {
-				videoErr = err
+				fail(err)
 				return
 			}
 			videos = append(videos, Download{Name: name, URL: target, Video: true})
 			return
 		}
 		if foundSource {
-			videoErr = fmt.Errorf("video has no supported MP4, M4V, MOV, or WebM source")
+			fail(errors.New("video has no supported MP4, M4V, MOV, or WebM source"))
 		} else {
-			videoErr = fmt.Errorf("video has no downloadable source")
+			fail(errors.New("video has no downloadable source"))
 		}
 	})
-	if videoErr != nil {
-		return nil, videoErr
-	}
-	return videos, nil
+	return videos, errors.Join(failures...)
 }
 
 func (s *Scraper) resolveWistia(ctx context.Context, video Download, referer string) (Download, error) {
-	response, err := s.Client.DoVideo(ctx, video.URL, referer)
+	data, err := s.Client.GetBytes(ctx, Request{Kind: REQUEST_VIDEO, URL: video.URL, Referer: referer})
 	if err != nil {
 		return Download{}, err
-	}
-	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, MAX_BODY+1))
-	if err != nil {
-		return Download{}, err
-	}
-	if len(data) > MAX_BODY {
-		return Download{}, fmt.Errorf("Wistia metadata exceeds %d bytes", MAX_BODY)
 	}
 	var metadata struct {
 		Media struct {
@@ -140,9 +130,9 @@ func (s *Scraper) resolveWistia(ctx context.Context, video Download, referer str
 		}
 	}
 	if bestURL == "" {
-		return Download{}, fmt.Errorf("Wistia video %s has no available MP4", video.WistiaID)
+		return Download{}, fmt.Errorf("wistia video %s has no available MP4", video.WistiaID)
 	}
-	target, err := s.Client.ResolveVideo(bestURL)
+	target, err := resolveURL(s.Client.Base(), bestURL, REQUEST_VIDEO)
 	if err != nil {
 		return Download{}, err
 	}

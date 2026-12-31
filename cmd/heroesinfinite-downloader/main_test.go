@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"heroesinfinite-downloader/internal/config"
 	"heroesinfinite-downloader/internal/site"
@@ -101,5 +105,54 @@ func TestSelectedProductsOnlyFetchesLibraryPage(t *testing.T) {
 	}
 	if requests != 1 || len(products) != 1 || products[0].Title != "November Collection" {
 		t.Fatalf("requests=%d, products=%#v", requests, products)
+	}
+}
+
+func TestRunContinuesAfterFailuresAndDownloadsWhileReadingPages(t *testing.T) {
+	archiveRequested := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		post := func(title, content string) {
+			_, _ = fmt.Fprintf(writer, `<div id="section-post_body"><div class="panel__block"><h1 class="panel__title">%s</h1>%s</div></div>
+				<a class="downloads__download" href="/courses/downloads/%s"><div class="media-body">%s</div></a>`, title, content, title, title)
+		}
+		switch request.URL.Path {
+		case "/library":
+			_, _ = writer.Write([]byte(`<div class="products__list">
+				<div class="product"><a href="/products/broken"><h4 class="product__title">Broken</h4></a></div>
+				<div class="product"><a href="/products/good"><h4 class="product__title">Good</h4></a></div></div>`))
+		case "/products/good":
+			for _, item := range []string{"video", "missing", "last"} {
+				_, _ = fmt.Fprintf(writer, `<div class="syllabus__item"><a href="/posts/%s"><p class="syllabus__title">%s</p></a></div>`, item, item)
+			}
+		case "/posts/video":
+			post("video", `<video src="/stream.m3u8"></video>`)
+		case "/posts/last":
+			select {
+			case <-archiveRequested:
+			case <-time.After(5 * time.Second):
+				t.Error("no download was started before the last page")
+			}
+			post("last", "")
+		case "/courses/downloads/video", "/courses/downloads/last":
+			once.Do(func() { close(archiveRequested) })
+			writer.Header().Set("Content-Type", "application/zip")
+			_, _ = writer.Write([]byte("archive"))
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	output := t.TempDir()
+	err := run(context.Background(), &config.Config{
+		BaseURL: server.URL, Cookie: "session=test", Output: output, Concurrency: 1, FolderTemplate: "{{.TITLE}}",
+	})
+	if err == nil || !strings.Contains(err.Error(), "3 pages or files") {
+		t.Fatalf("expected 3 failures, got %v", err)
+	}
+	for _, name := range []string{"video", "last"} {
+		if _, err := os.Stat(filepath.Join(output, "Good", "Uncategorized", name, name+".zip")); err != nil {
+			t.Error(err)
+		}
 	}
 }

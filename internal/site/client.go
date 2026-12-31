@@ -2,24 +2,30 @@ package site
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
 	"github.com/samber/lo"
+
+	"heroesinfinite-downloader/internal/cookies"
 )
 
 const (
-	BACKOFF_BASE = 500 * time.Millisecond
-	MAX_BODY     = 16 << 20
+	BACKOFF_BASE      = 500 * time.Millisecond
+	MAX_BACKOFF_SHIFT = 6
+	MAX_RETRY_AFTER   = 5 * time.Minute
+	MAX_REDIRECTS     = 10
+	MAX_BODY          = 16 << 20
 )
 
 type requestKind int
@@ -30,12 +36,30 @@ const (
 	REQUEST_VIDEO
 )
 
-// Client centralizes cookies, rate limiting, retries, and same-host request checks.
+var errStalled = errors.New("no data received before the timeout")
+
+// permanentError marks a failure that another attempt would not fix.
+type permanentError struct{ error }
+
+func (e permanentError) Unwrap() error { return e.error }
+
+func permanent(err error) error { return permanentError{err} }
+
+type statusError struct {
+	url        string
+	code       int
+	retryAfter time.Duration
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("GET %s: HTTP %d", e.url, e.code) }
+
+// Client centralizes cookies, rate limiting, retries, and trusted-host request checks.
 type Client struct {
 	http    *http.Client
 	base    *url.URL
 	delay   time.Duration
 	jitter  time.Duration
+	timeout time.Duration
 	retries int
 	agent   string
 
@@ -45,12 +69,21 @@ type Client struct {
 
 type ClientOptions struct {
 	BaseURL   string
-	Cookies   []*http.Cookie
+	Cookies   []*http.Cookie // Only the ones applicable to the BaseURL host are used
 	Delay     time.Duration
 	Jitter    time.Duration
-	Timeout   time.Duration
+	Timeout   time.Duration // Longest wait without receiving any data, 0 for no limit
 	Retries   int
 	UserAgent string
+}
+
+// Request describes a GET request for Fetch.
+type Request struct {
+	Kind    requestKind
+	URL     string
+	Referer string
+	// Prepare is optional, and called before each attempt with the error of the previous one, if any
+	Prepare func(header http.Header, previous error)
 }
 
 func NewClient(opts ClientOptions) (*Client, error) {
@@ -62,13 +95,14 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	jar.SetCookies(base, opts.Cookies)
+	jar.SetCookies(base, cookies.ForHost(opts.Cookies, base.Hostname()))
 
 	return &Client{
-		http:    &http.Client{Jar: jar, Timeout: opts.Timeout, CheckRedirect: sameHostRedirect(base.Host)},
+		http:    &http.Client{Jar: jar, CheckRedirect: sameHostRedirect(base.Host)},
 		base:    base,
 		delay:   opts.Delay,
 		jitter:  opts.Jitter,
+		timeout: opts.Timeout,
 		retries: opts.Retries,
 		agent:   opts.UserAgent,
 	}, nil
@@ -76,58 +110,47 @@ func NewClient(opts ClientOptions) (*Client, error) {
 
 func sameHostRedirect(host string) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return http.ErrUseLastResponse
+		if len(via) >= MAX_REDIRECTS {
+			return permanent(fmt.Errorf("stopped after %d redirects", MAX_REDIRECTS))
 		}
-		if req.URL.Host != host {
-			if len(via) > 0 {
-				original := via[0].URL
-				if req.URL.Scheme == "https" &&
-					((original.Host == host && (strings.HasPrefix(original.Path, "/courses/downloads/") || isImagePath(original.Path) ||
-						(isVideoPath(original.Path) && (isKajabiCDN(req.URL.Hostname()) || isWistiaHost(req.URL.Hostname()))))) ||
-						(isKajabiCDN(original.Hostname()) && isKajabiCDN(req.URL.Hostname())) ||
-						(isWistiaHost(original.Hostname()) && isWistiaHost(req.URL.Hostname()))) {
-					return nil
-				}
+		if req.URL.Host == host {
+			return nil
+		}
+		if len(via) > 0 && req.URL.Scheme == "https" {
+			original, target := via[0].URL, req.URL.Hostname()
+			fromSite := original.Host == host
+			if fromSite && (strings.HasPrefix(original.Path, "/courses/downloads/") || isImagePath(original.Path)) ||
+				fromSite && isVideoPath(original.Path) && (isKajabiCDN(target) || isWistiaHost(target)) ||
+				isKajabiCDN(original.Hostname()) && isKajabiCDN(target) ||
+				isWistiaHost(original.Hostname()) && isWistiaHost(target) {
+				return nil
 			}
-			return fmt.Errorf("redirect to foreign host %q refused", req.URL.Host)
 		}
-		return nil
+		return permanent(fmt.Errorf("redirect to foreign host %q refused", req.URL.Host))
 	}
 }
 
-func isVideoPath(pathname string) bool {
-	switch strings.ToLower(path.Ext(pathname)) {
-	case ".mp4", ".m4v", ".mov", ".webm":
-		return true
-	default:
-		return false
-	}
-}
-
-func isImagePath(pathname string) bool {
-	switch strings.ToLower(path.Ext(pathname)) {
-	case ".avif", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp":
-		return true
-	default:
-		return false
-	}
-}
-
-func (c *Client) spacing(base time.Duration) time.Duration {
-	if c.jitter <= 0 {
-		return base
-	}
-	return base + rand.N(c.jitter+1)
-}
-
+// wait spaces the requests sent to the site.
 func (c *Client) wait(ctx context.Context) error {
+	spacing := c.delay
+	if c.jitter > 0 {
+		spacing += rand.N(c.jitter + 1)
+	}
 	c.mu.Lock()
 	now := time.Now()
 	at := lo.Ternary(c.next.After(now), c.next, now)
-	c.next = at.Add(c.spacing(c.delay))
+	c.next = at.Add(spacing)
 	c.mu.Unlock()
 	return sleep(ctx, at.Sub(now))
+}
+
+// hold postpones the next requests sent to the site, once it asked to slow down.
+func (c *Client) hold(duration time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if until := time.Now().Add(duration); until.After(c.next) {
+		c.next = until
+	}
 }
 
 func sleep(ctx context.Context, duration time.Duration) error {
@@ -146,162 +169,171 @@ func sleep(ctx context.Context, duration time.Duration) error {
 
 func (c *Client) Base() *url.URL { return c.base }
 
-func (c *Client) Resolve(reference string) (string, error) {
-	target, err := c.base.Parse(strings.TrimSpace(reference))
+// Fetch sends a request and hands its successful response to consume. Errors returned by consume, for example an
+// interrupted body, are retried like request errors unless they are permanent.
+func (c *Client) Fetch(ctx context.Context, request Request, consume func(*http.Response) error) error {
+	rawURL, err := resolveURL(c.base, request.URL, request.Kind)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if target.Host != c.base.Host {
-		return "", fmt.Errorf("URL %q is outside %q", target.Redacted(), c.base.Host)
-	}
-	return target.String(), nil
-}
-
-func (c *Client) ResolveAsset(reference string) (string, error) {
-	target, err := c.base.Parse(strings.TrimSpace(reference))
+	target, err := url.Parse(rawURL)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if target.Host == c.base.Host && (target.Scheme == c.base.Scheme || target.Scheme == "https") {
-		return target.String(), nil
-	}
-	if target.Scheme != "https" || !isKajabiCDN(target.Hostname()) {
-		return "", fmt.Errorf("asset URL %q is outside the site and Kajabi CDN", target.Redacted())
-	}
-	return target.String(), nil
-}
+	onSite := target.Host == c.base.Host
 
-func isKajabiCDN(host string) bool {
-	host = strings.ToLower(host)
-	return host == "kajabi-cdn.com" || strings.HasSuffix(host, ".kajabi-cdn.com")
-}
-
-func isWistiaHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "wistia.com" || strings.HasSuffix(host, ".wistia.com") ||
-		host == "wistia.net" || strings.HasSuffix(host, ".wistia.net")
-}
-
-func (c *Client) ResolveVideo(reference string) (string, error) {
-	return videoURL(c.base, reference)
-}
-
-func videoURL(base *url.URL, reference string) (string, error) {
-	target, err := base.Parse(strings.TrimSpace(reference))
-	if err != nil {
-		return "", err
-	}
-	if target.Host == base.Host && (target.Scheme == base.Scheme || target.Scheme == "https") {
-		return target.String(), nil
-	}
-	if target.Scheme != "https" || (!isKajabiCDN(target.Hostname()) && !isWistiaHost(target.Hostname())) {
-		return "", fmt.Errorf("video URL %q is outside the site and trusted video hosts", target.Redacted())
-	}
-	return target.String(), nil
-}
-
-func (c *Client) Do(ctx context.Context, method, rawURL, referer string) (*http.Response, error) {
-	return c.do(ctx, method, rawURL, referer, REQUEST_DOCUMENT)
-}
-
-func (c *Client) DoImage(ctx context.Context, rawURL, referer string) (*http.Response, error) {
-	return c.do(ctx, http.MethodGet, rawURL, referer, REQUEST_IMAGE)
-}
-
-func (c *Client) DoVideo(ctx context.Context, rawURL, referer string) (*http.Response, error) {
-	return c.do(ctx, http.MethodGet, rawURL, referer, REQUEST_VIDEO)
-}
-
-func (c *Client) do(ctx context.Context, method, rawURL, referer string, kind requestKind) (*http.Response, error) {
-	var (
-		target string
-		err    error
-	)
-	if kind == REQUEST_IMAGE {
-		target, err = c.ResolveAsset(rawURL)
-	} else if kind == REQUEST_VIDEO {
-		target, err = c.ResolveVideo(rawURL)
-	} else {
-		target, err = c.Resolve(rawURL)
-	}
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	for attempt := 0; attempt <= c.retries; attempt++ {
-		if attempt > 0 {
-			wait := BACKOFF_BASE << (attempt - 1)
-			log.Debug().Str("url", target).Int("attempt", attempt).Dur("wait", wait).Err(lastErr).Msg("retrying")
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(wait):
+	var previous error
+	for attempt := 0; ; attempt++ {
+		if onSite { // CDNs are only limited by the number of concurrent downloads
+			if err := c.wait(ctx); err != nil {
+				return err
 			}
 		}
-		if err := c.wait(ctx); err != nil {
-			return nil, err
-		}
-		response, err := c.once(ctx, method, target, referer, kind)
-		if err == nil && response.StatusCode < http.StatusBadRequest {
-			return response, nil
-		}
+		err := c.attempt(ctx, target.String(), request, previous, consume)
 		if err == nil {
-			lastErr = fmt.Errorf("%s %s: HTTP %d", method, target, response.StatusCode)
-			retryable := response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError
-			_ = response.Body.Close()
-			if !retryable {
-				return nil, lastErr
-			}
-			continue
+			return nil
 		}
-		lastErr = err
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
+		if !retryable(err) {
+			return err
+		}
+		if attempt >= c.retries {
+			return fmt.Errorf("after %d retries: %w", c.retries, err)
+		}
+		wait := BACKOFF_BASE << min(attempt, MAX_BACKOFF_SHIFT)
+		var status *statusError
+		if errors.As(err, &status) && status.retryAfter > 0 {
+			if status.retryAfter > MAX_RETRY_AFTER {
+				return fmt.Errorf("server asked to retry only after %s: %w", status.retryAfter.Round(time.Second), err)
+			}
+			wait = max(wait, status.retryAfter)
+			if onSite {
+				c.hold(wait)
+			}
+		}
+		log.Debug().Str("url", target.Redacted()).Int("attempt", attempt+1).Dur("wait", wait).Err(err).Msg("retrying")
+		if err := sleep(ctx, wait); err != nil {
+			return err
+		}
+		previous = err
 	}
-	return nil, fmt.Errorf("after %d retries: %w", c.retries, lastErr)
 }
 
-func (c *Client) once(ctx context.Context, method, target, referer string, kind requestKind) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, target, nil)
-	if err != nil {
-		return nil, err
+func retryable(err error) bool {
+	var stop permanentError
+	if errors.As(err, &stop) {
+		return false
 	}
-	if kind == REQUEST_IMAGE {
-		request.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
-		request.Header.Set("Sec-Fetch-Dest", "image")
-		request.Header.Set("Sec-Fetch-Mode", "no-cors")
-	} else if kind == REQUEST_VIDEO {
-		request.Header.Set("Accept", "*/*")
-		request.Header.Set("Sec-Fetch-Dest", "video")
-		request.Header.Set("Sec-Fetch-Mode", "no-cors")
-	} else {
-		request.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-		request.Header.Set("Sec-Fetch-Dest", "document")
-		request.Header.Set("Sec-Fetch-Mode", "navigate")
+	var status *statusError
+	if errors.As(err, &status) {
+		return status.code == http.StatusTooManyRequests || status.code >= http.StatusInternalServerError ||
+			status.code == http.StatusRequestedRangeNotSatisfiable // Prepare then restarts from the beginning
 	}
-	request.Header.Set("Accept-Language", "en-US,en;q=0.5")
-	request.Header.Set("Cache-Control", "no-cache")
-	request.Header.Set("Pragma", "no-cache")
-	request.Header.Set("User-Agent", c.agent)
-	request.Header.Set("Sec-Fetch-Site", "same-origin")
-	request.Header.Set("Referer", lo.CoalesceOrEmpty(referer, c.base.JoinPath("/").String()))
-	return c.http.Do(request)
+	return true
 }
 
-// GetBytes retrieves a bounded HTML response.
-func (c *Client) GetBytes(ctx context.Context, rawURL, referer string) ([]byte, error) {
-	response, err := c.Do(ctx, http.MethodGet, rawURL, referer)
+func (c *Client) attempt(ctx context.Context, target string, request Request, previous error, consume func(*http.Response) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, err
+		return permanent(err)
+	}
+	c.setHeaders(httpRequest.Header, request)
+	if request.Prepare != nil {
+		request.Prepare(httpRequest.Header, previous)
+	}
+
+	var timer *time.Timer
+	if c.timeout > 0 {
+		timer = time.AfterFunc(c.timeout, func() { cancel(errStalled) })
+		defer timer.Stop()
+	}
+	response, err := c.http.Do(httpRequest)
+	if err != nil {
+		return stallCause(ctx, err)
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, MAX_BODY+1))
+	if timer != nil {
+		timer.Stop()
+		response.Body = &stallBody{ReadCloser: response.Body, timer: timer, timeout: c.timeout}
+	}
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		return &statusError{url: target, code: response.StatusCode, retryAfter: retryAfter(response.Header, time.Now())}
+	}
+	return stallCause(ctx, consume(response))
+}
+
+// stallBody only counts the time spent waiting for data, whatever the total duration of the transfer.
+type stallBody struct {
+	io.ReadCloser
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (b *stallBody) Read(buffer []byte) (int, error) {
+	b.timer.Reset(b.timeout)
+	defer b.timer.Stop()
+	return b.ReadCloser.Read(buffer)
+}
+
+func stallCause(ctx context.Context, err error) error {
+	if err != nil && errors.Is(context.Cause(ctx), errStalled) {
+		return errStalled
+	}
+	return err
+}
+
+// retryAfter reads the Retry-After header, in seconds or as a date.
+func retryAfter(header http.Header, now time.Time) time.Duration {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil {
+		return max(0, time.Duration(seconds)*time.Second)
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
+}
+
+func (c *Client) setHeaders(header http.Header, request Request) {
+	switch request.Kind {
+	case REQUEST_IMAGE:
+		header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+		header.Set("Sec-Fetch-Dest", "image")
+		header.Set("Sec-Fetch-Mode", "no-cors")
+	case REQUEST_VIDEO:
+		header.Set("Accept", "*/*")
+		header.Set("Sec-Fetch-Dest", "video")
+		header.Set("Sec-Fetch-Mode", "no-cors")
+	default:
+		header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		header.Set("Sec-Fetch-Dest", "document")
+		header.Set("Sec-Fetch-Mode", "navigate")
+	}
+	header.Set("Accept-Language", "en-US,en;q=0.5")
+	header.Set("Cache-Control", "no-cache")
+	header.Set("Pragma", "no-cache")
+	header.Set("User-Agent", c.agent)
+	header.Set("Sec-Fetch-Site", "same-origin")
+	header.Set("Referer", lo.CoalesceOrEmpty(request.Referer, c.base.JoinPath("/").String()))
+}
+
+// GetBytes retrieves a bounded response, for pages and metadata.
+func (c *Client) GetBytes(ctx context.Context, request Request) ([]byte, error) {
+	var body []byte
+	err := c.Fetch(ctx, request, func(response *http.Response) error {
+		var err error
+		body, err = io.ReadAll(io.LimitReader(response.Body, MAX_BODY+1))
+		if err == nil && len(body) > MAX_BODY {
+			err = permanent(fmt.Errorf("response from %q exceeds %d bytes", request.URL, MAX_BODY))
+		}
+		return err
+	})
 	if err != nil {
 		return nil, err
-	}
-	if len(body) > MAX_BODY {
-		return nil, fmt.Errorf("response from %q exceeds %d bytes", rawURL, MAX_BODY)
 	}
 	return body, nil
 }

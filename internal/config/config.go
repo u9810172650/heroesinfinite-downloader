@@ -22,10 +22,10 @@ type Config struct {
 	Items          []string      `arg:"short=i,long=item,group=Selection,help=Case-insensitive item title substring; repeatable"`
 	List           bool          `arg:"short=l,long=list,group=Selection,help=List library products without opening them"`
 	Force          bool          `arg:"long=force,group=Download,help=Download files again even when they already exist"`
-	Concurrency    int           `arg:"short=j,long=concurrency,default=2,group=Download,help=Concurrent downloads"`
-	Delay          time.Duration `arg:"long=delay,default=1s,group=Network,help=Minimum delay between requests"`
+	Concurrency    int           `arg:"short=j,long=concurrency,default=3,group=Download,help=Concurrent downloads"`
+	Delay          time.Duration `arg:"long=delay,default=1s,group=Network,help=Minimum delay between requests to the site; not applied to its CDNs"`
 	Jitter         time.Duration `arg:"long=jitter,default=250ms,group=Network,help=Random extra delay up to this duration"`
-	Timeout        time.Duration `arg:"long=timeout,default=10m,group=Network,help=Timeout for one request"`
+	Timeout        time.Duration `arg:"long=timeout,default=1m,group=Network,help=Longest wait without receiving any data; 0 for no limit"`
 	Retries        int           `arg:"long=retries,default=3,group=Network,help=Retries on network errors and 429/5xx responses"`
 	UserAgent      string        `arg:"long=user-agent,default=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML\\, like Gecko) Chrome/155.0.0.0 Safari/537.36,group=Network,help=User-Agent header"`
 	LogLevel       string        `arg:"long=log-level,env=HEROESINFINITE_LOG_LEVEL,default=info,group=Logging,help=Log level (trace\\, debug\\, info\\, warn\\, error)"`
@@ -34,8 +34,8 @@ type Config struct {
 // Validate implements argweave.Validator.
 func (c *Config) Validate() []error {
 	var errs []error
-	if _, err := template.New("folder").Option("missingkey=error").Parse(c.FolderTemplate); err != nil {
-		errs = append(errs, fmt.Errorf("invalid --folder-template: %w", err))
+	if _, err := c.ParseFolderTemplate(); err != nil {
+		errs = append(errs, err)
 	}
 	if c.CookiesFile == "" && c.Cookie == "" {
 		errs = append(errs, errors.New("authentication required: set --cookies-file or --cookie"))
@@ -52,5 +52,16 @@ func (c *Config) Validate() []error {
 	if c.Delay < 0 || c.Jitter < 0 {
 		errs = append(errs, errors.New("--delay and --jitter must be >= 0"))
 	}
+	if c.Timeout < 0 {
+		errs = append(errs, errors.New("--timeout must be >= 0"))
+	}
 	return errs
+}
+
+func (c *Config) ParseFolderTemplate() (*template.Template, error) {
+	parsed, err := template.New("folder").Option("missingkey=error").Parse(c.FolderTemplate)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --folder-template: %w", err)
+	}
+	return parsed, nil
 }

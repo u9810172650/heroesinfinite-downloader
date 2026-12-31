@@ -57,57 +57,6 @@ func TestProductFolderTemplate(t *testing.T) {
 	}
 }
 
-func TestDownloadMovesOriginalProductFolderWithoutRequest(t *testing.T) {
-	output := t.TempDir()
-	original := "October 2026 - Product"
-	oldPath := filepath.Join(output, original, "Heroes", "Item", "Archive.zip")
-	if err := os.MkdirAll(filepath.Dir(oldPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(oldPath, []byte("existing"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tmpl := template.Must(template.New("folder").Option("missingkey=error").Parse("Heroes Infinite - {{.YEAR_ISO}} - {{.TITLE}}"))
-	scraper := &Scraper{Output: output, FolderTemplate: tmpl}
-	downloaded, err := scraper.Download(context.Background(), PlanItem{
-		Product:  Product{Title: original},
-		Item:     Item{Title: "Item", Category: "Heroes"},
-		Download: Download{Name: "Archive"},
-	})
-	if err != nil || downloaded {
-		t.Fatalf("got downloaded=%v, err=%v", downloaded, err)
-	}
-	content, err := os.ReadFile(filepath.Join(output, "Heroes Infinite - 2026-10 - Product", "Heroes", "Item", "Archive.zip"))
-	if err != nil || string(content) != "existing" {
-		t.Fatalf("moved file content %q, err %v", content, err)
-	}
-}
-
-func TestDownloadMovesProductImageFromOriginalFolder(t *testing.T) {
-	output := t.TempDir()
-	original := "October 2026 - Product"
-	oldPath := filepath.Join(output, original, "cover.jpg")
-	if err := os.MkdirAll(filepath.Dir(oldPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(oldPath, []byte("cover"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tmpl := template.Must(template.New("folder").Parse("Heroes Infinite - {{.YEAR_ISO}} - {{.TITLE}}"))
-	scraper := &Scraper{Output: output, FolderTemplate: tmpl}
-	downloaded, err := scraper.Download(context.Background(), PlanItem{
-		Product: Product{Title: original}, ProductImage: true,
-		Download: Download{Name: "cover.jpg", Image: true},
-	})
-	if err != nil || downloaded {
-		t.Fatalf("got downloaded=%v, err=%v", downloaded, err)
-	}
-	content, err := os.ReadFile(filepath.Join(output, "Heroes Infinite - 2026-10 - Product", "cover.jpg"))
-	if err != nil || string(content) != "cover" {
-		t.Fatalf("moved image content %q, err %v", content, err)
-	}
-}
-
 func TestScraperBuildsPlanAndDownloadsFiles(t *testing.T) {
 	var server *httptest.Server
 	imageRequests := 0
@@ -219,50 +168,6 @@ func TestBasesAreSavedDirectlyUnderCategory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(scraper.Output, "Sample Product", "Bases", "STL_Hybrid_bases_Supported.zip")); err != nil {
 		t.Fatalf("base archive not saved directly under category: %v", err)
-	}
-}
-
-func TestDownloadMovesLegacyFileWithoutRequestingItAgain(t *testing.T) {
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		requests++
-		writer.Header().Set("Content-Type", "application/zip")
-		_, _ = writer.Write([]byte("unexpected redownload"))
-	}))
-	defer server.Close()
-
-	client, err := NewClient(ClientOptions{BaseURL: server.URL, UserAgent: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	output := t.TempDir()
-	legacyPath := filepath.Join(output, "Sample Product", "Sample Item", "STL_Sample_Item.zip")
-	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(legacyPath, []byte("existing archive"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	scraper := &Scraper{Client: client, Output: output, Concurrency: 1}
-	downloaded, err := scraper.Download(context.Background(), PlanItem{
-		Product: Product{Title: "Sample Product"},
-		Item:    Item{Title: "Sample Item", Category: "Heroes"},
-		Download: Download{
-			Name: "STL_Sample_Item",
-			URL:  server.URL + "/courses/downloads/1/stl_sample_item",
-		},
-	})
-	if err != nil || downloaded {
-		t.Fatalf("got downloaded=%v, err=%v", downloaded, err)
-	}
-	if requests != 0 {
-		t.Fatalf("made %d requests for an existing download", requests)
-	}
-	movedPath := filepath.Join(output, "Sample Product", "Heroes", "Sample Item", "STL_Sample_Item.zip")
-	content, err := os.ReadFile(movedPath)
-	if err != nil || string(content) != "existing archive" {
-		t.Fatalf("moved file content %q, err %v", content, err)
 	}
 }
 
