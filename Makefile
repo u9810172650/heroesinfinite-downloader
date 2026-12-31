@@ -6,10 +6,12 @@ DISTRIBUTION_DIR := $(ROOT_DIR)/distribution
 VERSION := 0.1.0
 VERSION_LABEL := SNAPSHOT
 VERSION_NAME :=
+# Released platforms, as <GOOS>_<GOARCH>
+PLATFORMS := linux_amd64 linux_arm64 windows_amd64 darwin_amd64 darwin_arm64
 CGO_ENABLED=CGO_ENABLED=0
 LDFLAGS := -trimpath -ldflags "-s -w -X github.com/SR-G/sul.BuildVersion=$(VERSION) -X github.com/SR-G/sul.BuildVersionLabel=$(VERSION_LABEL) -X github.com/SR-G/sul.BuildVersionName=$(VERSION_NAME)"
 
-.PHONY: all build clean format generate help lint mod run test
+.PHONY: all build clean distribution format generate get-version help lint mod race run test
 
 all: test build
 
@@ -20,19 +22,17 @@ build: ## Build the CLI binary
 clean: ## Remove generated binaries
 	rm -rf $(BUILD_DIR) ${DISTRIBUTION_DIR} >/dev/null 2>&1
 
-distribution: ## [RELEASE] Build the target archive with the expected binaries
-	mkdir -p ${DISTRIBUTION_DIR} $(BUILD_DIR) ${BUILD_DIR}/windows_amd64 ${BUILD_DIR}/linux_amd64 ${BUILD_DIR}/linux_arm64 ${BUILD_DIR}/darwin_amd64 ${BUILD_DIR}/darwin_arm64
-	${CGO_ENABLED} GOARCH=amd64 GOOS=windows go build ${LDFLAGS} -o ${BUILD_DIR}/windows_amd64/${BINARY}.exe                ${PACKAGE}
-	${CGO_ENABLED} GOARCH=amd64 GOOS=linux   go build ${LDFLAGS} -o ${BUILD_DIR}/linux_amd64/${BINARY} ${LINUX_EXTRA_FLAGS} ${PACKAGE}
-	${CGO_ENABLED} GOARCH=arm64 GOOS=linux   go build ${LDFLAGS} -o ${BUILD_DIR}/linux_arm64/${BINARY} ${LINUX_EXTRA_FLAGS} ${PACKAGE}
-	${CGO_ENABLED} GOARCH=amd64 GOOS=darwin  go build ${LDFLAGS} -o ${BUILD_DIR}/darwin_amd64/${BINARY} ${PACKAGE}
-	${CGO_ENABLED} GOARCH=arm64 GOOS=darwin  go build ${LDFLAGS} -o ${BUILD_DIR}/darwin_arm64/${BINARY} ${PACKAGE}
-
-	cp ${BUILD_DIR}/windows_amd64/${BINARY}.exe ${DISTRIBUTION_DIR}/${BINARY}-windows-amd64
-	cp ${BUILD_DIR}/linux_amd64/${BINARY}       ${DISTRIBUTION_DIR}/${BINARY}-linux-amd64
-	cp ${BUILD_DIR}/linux_arm64/${BINARY}       ${DISTRIBUTION_DIR}/${BINARY}-linux-arm64
-	cp ${BUILD_DIR}/darwin_amd64/${BINARY}      ${DISTRIBUTION_DIR}/${BINARY}-macos-amd64
-	cp ${BUILD_DIR}/darwin_arm64/${BINARY}      ${DISTRIBUTION_DIR}/${BINARY}-macos-arm64
+distribution: clean ## [RELEASE] Build the release binaries for all platforms in distribution/
+	mkdir -p $(DISTRIBUTION_DIR)
+	@set -e; for platform in $(PLATFORMS); do \
+		os=$${platform%_*}; arch=$${platform#*_}; name=$$os; ext=; \
+		case $$os in \
+			windows) ext=.exe ;; \
+			darwin) name=macos ;; \
+		esac; \
+		echo "Building $$platform"; \
+		$(CGO_ENABLED) GOOS=$$os GOARCH=$$arch go build $(LDFLAGS) -o $(DISTRIBUTION_DIR)/$(BINARY)-$$name-$$arch$$ext $(PACKAGE); \
+	done
 
 format: ## Format Go source files
 	gofmt -w $$(find . -type f -name '*.go')
@@ -40,14 +40,20 @@ format: ## Format Go source files
 generate: ## Generate configuration documentation from argweave tags
 	go generate ./...
 
-lint: ## Run go vet
-	go vet ./...
+get-version: ## Display the current version, as expected for the release tag
+	@echo "v$(VERSION)-$(VERSION_LABEL)"
+
+lint: ## Run go vet for every supported system
+	@set -e; for os in linux windows darwin; do echo "go vet ($$os)"; GOOS=$$os go vet ./...; done
 
 mod: ## Tidy Go dependencies
 	go mod tidy
 
 run: ## Run the CLI with ARGS, for example make run ARGS='--list'
 	go run $(PACKAGE) $(ARGS)
+
+race: ## Run all tests with the race detector
+	go test -race ./...
 
 test: ## Run all tests
 	go test ./...

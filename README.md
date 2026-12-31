@@ -71,7 +71,15 @@ Configuration can also be supplied by environment variables or a JSON/TOML confi
 make build
 make test
 make generate
+make distribution # binaries for all platforms, in distribution/
 ```
+
+## Release
+
+1. Set `VERSION` and `VERSION_LABEL` (`SNAPSHOT` or `RELEASE`) in the `Makefile`, and describe the version in `CHANGELOG.md`.
+2. Commit, then push the matching tag: `git tag "$(make -s get-version)"` and `git push github "$(make -s get-version)"`.
+
+GitHub Actions then checks the code, builds the Linux, Windows and macOS binaries, and publishes them with their checksums. A `SNAPSHOT` is published as a pre-release.
 
 ## Usage
 

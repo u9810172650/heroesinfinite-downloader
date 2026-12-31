@@ -1,0 +1,103 @@
+name: Reusable Go verification
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Checks and binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          files="$(gofmt -l cmd internal)"
+          if [ -n "$files" ]; then
+            echo "The following Go files are not formatted:"
+            printf '%s\n' "$files"
+            exit 1
+          fi
+
+      - name: Check generated documentation
+        run: |
+          make generate
+          if ! git diff --exit-code README.md docs; then
+            echo "::error::The documentation does not match internal/config/config.go: run 'make generate' and commit the result"
+            exit 1
+          fi
+
+      - name: Run race-enabled tests
+        run: make race
+
+      - name: Run static analysis for every supported system
+        run: make lint
+
+      - name: Build release files
+        run: make distribution
+
+      - name: Keep binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: distribution/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Runs the tests, then the binary that was cross-compiled above, on each system
+  native:
+    name: ${{ matrix.binary }}
+    needs: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, binary: linux-amd64 }
+          - { os: ubuntu-24.04-arm, binary: linux-arm64 }
+          - { os: windows-latest, binary: windows-amd64.exe }
+          - { os: macos-15-intel, binary: macos-amd64 }
+          - { os: macos-latest, binary: macos-arm64 }
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Get binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: distribution
+
+      - name: Start the released binary
+        env:
+          BINARY: distribution/heroesinfinite-downloader-${{ matrix.binary }}
+        run: |
+          chmod +x "$BINARY" # Not kept by artifacts
+          version="$(sed -n 's/^VERSION := //p' Makefile)"
+          "$BINARY" --version | tee version.txt
+          grep -F "$version" version.txt
+          "$BINARY" --help > /dev/null

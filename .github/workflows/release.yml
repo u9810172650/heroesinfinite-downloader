@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check version and release notes
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The version is only defined in the Makefile, the tag has to match it
+      - name: Compare tag and Makefile version
+        run: |
+          expected="$(make -s get-version)"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the Makefile version $expected"
+            exit 1
+          fi
+
+      # Done before the long checks, in order to fail early if CHANGELOG.md has not been updated
+      - name: Write release notes
+        run: |
+          # Last RELEASE and not last tag: a RELEASE has to include what its SNAPSHOTs already contained. Empty for the first one
+          previous="$(git describe --tags --abbrev=0 --match '*-RELEASE' HEAD^ 2>/dev/null || true)"
+          .github/scripts/release-notes.sh "$GITHUB_REF_NAME" "$previous" > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+          retention-days: 1
+
+  verify:
+    needs: prepare
+    uses: ./.github/workflows/verify.yml
+
+  publish:
+    name: Publish binaries
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      # The very same files as the ones started on each system by verify.yml
+      - name: Get binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: distribution
+
+      - name: Get release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: notes
+
+      - name: Create checksums
+        working-directory: distribution
+        run: sha256sum heroesinfinite-downloader-* > checksums.txt
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in
+            *-SNAPSHOT) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" distribution/* \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            "${flags[@]}"
