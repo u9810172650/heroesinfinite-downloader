@@ -1,0 +1,11 @@
+/bin/
+/downloads/
+/downloads_/
+/cookies*.txt
+/cookies*.json
+/references/*cookies*.txt
+/references/*cookies*.json
+/build/
+/distribution/
+*.log
+*.tmp
