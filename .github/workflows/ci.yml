@@ -2,13 +2,21 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new push replaces the run still in progress for the same branch or pull request
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     uses: ./.github/workflows/verify.yml
+    with:
+      # Waiting for macOS runners takes minutes: only on releases, or when started by hand
+      macos: ${{ github.event_name == 'workflow_dispatch' }}

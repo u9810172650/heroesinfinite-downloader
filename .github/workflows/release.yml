@@ -50,6 +50,8 @@ jobs:
   verify:
     needs: prepare
     uses: ./.github/workflows/verify.yml
+    with:
+      macos: true
 
   publish:
     name: Publish binaries

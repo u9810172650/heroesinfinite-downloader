@@ -2,6 +2,11 @@ name: Reusable Go verification
 
 on:
   workflow_call:
+    inputs:
+      macos:
+        description: Also run the tests and the binaries on macOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,17 +64,19 @@ jobs:
   native:
     name: ${{ matrix.binary }}
     needs: linux
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ fromJSON('{
+        "linux-amd64": "ubuntu-latest",
+        "linux-arm64": "ubuntu-24.04-arm",
+        "windows-amd64.exe": "windows-latest",
+        "macos-amd64": "macos-15-intel",
+        "macos-arm64": "macos-latest"
+      }')[matrix.binary] }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, binary: linux-amd64 }
-          - { os: ubuntu-24.04-arm, binary: linux-arm64 }
-          - { os: windows-latest, binary: windows-amd64.exe }
-          - { os: macos-15-intel, binary: macos-amd64 }
-          - { os: macos-latest, binary: macos-arm64 }
+        binary: ${{ fromJSON(inputs.macos && '["linux-amd64", "linux-arm64", "windows-amd64.exe", "macos-amd64", "macos-arm64"]' || '["linux-amd64", "linux-arm64", "windows-amd64.exe"]') }}
     defaults:
       run:
         shell: bash
@@ -78,12 +85,15 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      # Already tested by the linux job, with the race detector
       - name: Set up Go
+        if: matrix.binary != 'linux-amd64'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: Run tests
+        if: matrix.binary != 'linux-amd64'
         run: go test ./...
 
       - name: Get binaries

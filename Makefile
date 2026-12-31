@@ -4,7 +4,7 @@ PACKAGE := ./cmd/heroesinfinite-downloader
 BINARY := heroesinfinite-downloader
 DISTRIBUTION_DIR := $(ROOT_DIR)/distribution
 VERSION := 0.1.0
-VERSION_LABEL := SNAPSHOT
+VERSION_LABEL := RELEASE
 VERSION_NAME :=
 # Released platforms, as <GOOS>_<GOARCH>
 PLATFORMS := linux_amd64 linux_arm64 windows_amd64 darwin_amd64 darwin_arm64
@@ -43,8 +43,9 @@ generate: ## Generate configuration documentation from argweave tags
 get-version: ## Display the current version, as expected for the release tag
 	@echo "v$(VERSION)-$(VERSION_LABEL)"
 
+# Same compilation settings as distribution, so that both share the Go build cache
 lint: ## Run go vet for every supported system
-	@set -e; for os in linux windows darwin; do echo "go vet ($$os)"; GOOS=$$os go vet ./...; done
+	@set -e; for os in linux windows darwin; do echo "go vet ($$os)"; $(CGO_ENABLED) GOOS=$$os go vet -trimpath ./...; done
 
 mod: ## Tidy Go dependencies
 	go mod tidy
