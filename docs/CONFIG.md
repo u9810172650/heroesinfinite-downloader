@@ -11,7 +11,7 @@
 | Selection | []string | `--item` | `-i` | - | No | - | No | - | - | - | - | Case-insensitive item title substring; repeatable |
 | Selection | bool | `--list` | `-l` | - | No | - | No | - | - | - | - | List library products without opening them |
 | Download | bool | `--force` | - | - | No | - | No | - | - | - | - | Download files again even when they already exist |
-| Download | int | `--concurrency` | `-j` | - | No | - | No | `2` | - | - | - | Concurrent downloads |
+| Download | int | `--concurrency` | `-j` | - | No | - | No | `3` | - | - | - | Concurrent downloads |
 | Network | time.Duration | `--delay` | - | - | No | - | No | `1s` | - | - | - | Minimum delay between requests to the site; not applied to its CDNs |
 | Network | time.Duration | `--jitter` | - | - | No | - | No | `250ms` | - | - | - | Random extra delay up to this duration |
 | Network | time.Duration | `--timeout` | - | - | No | - | No | `1m` | - | - | - | Longest wait without receiving any data; 0 for no limit |
